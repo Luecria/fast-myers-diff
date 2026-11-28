@@ -1,4 +1,4 @@
-/** Exact makefun-diff/1 line patches using an interned Myers search. */
+/** Exact makefun-diff/1 line patches using an interned Myers search (optimized). */
 export function run(input) {
   if (typeof input === 'string') input = JSON.parse(input);
   if (input === null || typeof input !== 'object') input = {};
@@ -31,11 +31,15 @@ export function run(input) {
   const fresh = split(input.new);
   const N = old.lines.length;
   const M = fresh.lines.length;
+  const oldCodes = old.codes;
+  const freshCodes = fresh.codes;
+  const oldLines = old.lines;
+  const freshLines = fresh.lines;
   let p = 0;
-  while (p < N && p < M && old.codes[p] === fresh.codes[p]) p++;
+  while (p < N && p < M && oldCodes[p] === freshCodes[p]) p++;
   let s = 0;
   while (s < N - p && s < M - p &&
-         old.codes[N - s - 1] === fresh.codes[M - s - 1]) s++;
+         oldCodes[N - s - 1] === freshCodes[M - s - 1]) s++;
   const n = N - p - s;
   const m = M - p - s;
   if (n === 0 && m === 0) {
@@ -47,90 +51,116 @@ export function run(input) {
   const lines = [];
   for (let i = 0; i < p; i++) {
     types.push('=');
-    lines.push(old.lines[i]);
+    lines.push(oldLines[i]);
   }
   if (n === 0) {
     for (let i = 0; i < m; i++) {
       types.push('+');
-      lines.push(fresh.lines[p + i]);
+      lines.push(freshLines[p + i]);
     }
   } else if (m === 0) {
     for (let i = 0; i < n; i++) {
       types.push('-');
-      lines.push(old.lines[p + i]);
+      lines.push(oldLines[p + i]);
     }
   } else {
-    const offset = Math.max(n, m);
-    // Padding preserves every edge diagonal through distance n + m.
-    const padding = Math.min(n, m) + 1;
-    const V = new Int32Array((offset + padding) * 2 + 1);
-    const base = offset + padding;
-    const trace = [];
-    let distance = 0;
-    // The deletion-preferred tie-break makes the output match makefun-diff exactly.
-    search: for (let d = 0; d <= n + m; d++) {
-      for (let k = -d; k <= d; k += 2) {
-        let x;
-        if (k === -d) x = V[base + k + 1];
-        else if (k === d) x = V[base + k - 1] + 1;
-        else if (V[base + k - 1] < V[base + k + 1]) x = V[base + k + 1];
-        else x = V[base + k - 1] + 1;
-        let y = x - k;
-        // Clamp along this diagonal, retaining the invariant y = x - k.
-        if (x > n) { x = n; y = x - k; }
-        if (y > m) { y = m; x = y + k; }
-        while (x >= 0 && y >= 0 && x < n && y < m &&
-               old.codes[p + x] === fresh.codes[p + y]) {
-          x++;
-          y++;
+    // Fast path: the middle regions share no line at all, so the shortest
+    // script deletes every old line and inserts every new line. Any shortest
+    // script renders identically here (one change run, deletions before
+    // insertions), so skipping the search is exact.
+    let disjoint = true;
+    const seen = new Set();
+    for (let i = 0; i < n; i++) seen.add(oldCodes[p + i]);
+    for (let j = 0; j < m; j++) {
+      if (seen.has(freshCodes[p + j])) { disjoint = false; break; }
+    }
+    if (disjoint) {
+      for (let i = 0; i < n; i++) {
+        types.push('-');
+        lines.push(oldLines[p + i]);
+      }
+      for (let j = 0; j < m; j++) {
+        types.push('+');
+        lines.push(freshLines[p + j]);
+      }
+    } else {
+      const offset = Math.max(n, m);
+      // Padding preserves every edge diagonal through distance n + m.
+      const padding = Math.min(n, m) + 1;
+      const V = new Int32Array((offset + padding) * 2 + 1);
+      const base = offset + padding;
+      // Compact trace: at step d store only V[base-d-1 .. base+d+1]
+      // (length 2d+3). Entries outside the valid k range were never written
+      // and read as 0, exactly as the oversized array did, so backtracking
+      // with these windows reproduces the full-slice trace bit for bit.
+      const trace = [];
+      let distance = 0;
+      // The deletion-preferred tie-break makes the output match makefun-diff exactly.
+      search: for (let d = 0; d <= n + m; d++) {
+        for (let k = -d; k <= d; k += 2) {
+          const bk = base + k;
+          let x;
+          if (k === -d) x = V[bk + 1];
+          else if (k === d) x = V[bk - 1] + 1;
+          else if (V[bk - 1] < V[bk + 1]) x = V[bk + 1];
+          else x = V[bk - 1] + 1;
+          let y = x - k;
+          // Clamp along this diagonal, retaining the invariant y = x - k.
+          if (x > n) { x = n; y = x - k; }
+          if (y > m) { y = m; x = y + k; }
+          while (x < n && y < m && oldCodes[p + x] === freshCodes[p + y]) {
+            x++;
+            y++;
+          }
+          V[bk] = x;
+          if (x >= n && y >= m) {
+            trace.push(V.slice(base - d - 1, base + d + 2));
+            distance = d;
+            break search;
+          }
         }
-        V[base + k] = x;
-        if (x >= n && y >= m) {
-          trace.push(V.slice());
-          distance = d;
-          break search;
+        trace.push(V.slice(base - d - 1, base + d + 2));
+      }
+      const reverseTypes = [];
+      const reverseLines = [];
+      let x = n;
+      let y = m;
+      for (let d = distance; d > 0; d--) {
+        // trace[d-1] covers k in [-d, d]; index for diagonal k is k + d.
+        const previous = trace[d - 1];
+        const k = x - y;
+        const insertion = k === -d || (k !== d &&
+          previous[k + d - 1] < previous[k + d + 1]);
+        const previousK = insertion ? k + 1 : k - 1;
+        const previousX = previous[previousK + d];
+        const previousY = previousX - previousK;
+        while (x > previousX && y > previousY) {
+          reverseTypes.push('=');
+          reverseLines.push(oldLines[p + --x]);
+          y--;
+        }
+        if (insertion) {
+          reverseTypes.push('+');
+          reverseLines.push(freshLines[p + --y]);
+        } else {
+          reverseTypes.push('-');
+          reverseLines.push(oldLines[p + --x]);
         }
       }
-      trace.push(V.slice());
-    }
-    const reverseTypes = [];
-    const reverseLines = [];
-    let x = n;
-    let y = m;
-    for (let d = distance; d > 0; d--) {
-      const previous = trace[d - 1];
-      const k = x - y;
-      const insertion = k === -d || (k !== d &&
-        previous[base + k - 1] < previous[base + k + 1]);
-      const previousK = insertion ? k + 1 : k - 1;
-      const previousX = previous[base + previousK];
-      const previousY = previousX - previousK;
-      while (x > previousX && y > previousY) {
+      while (x > 0 && y > 0) {
         reverseTypes.push('=');
-        reverseLines.push(old.lines[p + --x]);
+        reverseLines.push(oldLines[p + --x]);
         y--;
       }
-      if (insertion) {
-        reverseTypes.push('+');
-        reverseLines.push(fresh.lines[p + --y]);
-      } else {
-        reverseTypes.push('-');
-        reverseLines.push(old.lines[p + --x]);
+      for (let i = reverseTypes.length - 1; i >= 0; i--) {
+        types.push(reverseTypes[i]);
+        lines.push(reverseLines[i]);
       }
-    }
-    while (x > 0 && y > 0) {
-      reverseTypes.push('=');
-      reverseLines.push(old.lines[p + --x]);
-      y--;
-    }
-    for (let i = reverseTypes.length - 1; i >= 0; i--) {
-      types.push(reverseTypes[i]);
-      lines.push(reverseLines[i]);
     }
   }
   for (let i = N - s; i < N; i++) {
     types.push('=');
-    lines.push(old.lines[i]);
+    lines.push(oldLines[i]);
   }
 
   const count = types.length;
