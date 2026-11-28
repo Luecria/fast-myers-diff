@@ -1,6 +1,11 @@
 /** Exact makefun-diff/1 line patches using an interned Myers search. */
 export function run(input) {
   if (typeof input === 'string') input = JSON.parse(input);
+  if (input === null || typeof input !== 'object') input = {};
+  input = {
+    old: Array.isArray(input.old) ? input.old.join('\n') : input.old == null ? '' : String(input.old),
+    new: Array.isArray(input.new) ? input.new.join('\n') : input.new == null ? '' : String(input.new)
+  };
   const ids = new Map();
   let nextId = 1;
   function split(text) {
